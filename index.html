@@ -1063,28 +1063,45 @@ function computeNscTotals(){
 
 /** Total current value of ALL 7 investment categories, in PKR. */
 function computeTotalInvestmentsValue(){
+  return INVESTMENT_CAT_ORDER.reduce((sum, cat) => sum + investmentCategoryCurrentValue(cat), 0);
+}
+
+/* Amounts typed into the Monthly Plan ("Total invested") count as money you hold
+   in that category. Only the part not already covered by recorded buy
+   transactions for that month is added, so nothing is counted twice. */
+function planManualInvested(catKey){
+  const overrides = (DATA.settings_monthlyPlan && DATA.settings_monthlyPlan.actualOverrides) || {};
   let total = 0;
-  Object.keys(MARKET_CATS).forEach(k => total += computeMarketCategoryTotals(k).totalCurrentValue);
-  total += computePrizeBondsTotals().totalCurrentValue;
-  total += computeNscTotals().totalCurrentValue;
-  return total;
+  Object.keys(overrides).forEach(mKey => {
+    const m = overrides[mKey];
+    if (!m || !Object.prototype.hasOwnProperty.call(m, catKey)) return;
+    total += (Number(m[catKey]) || 0) - autoMonthlyActualForCategory(catKey, mKey);
+  });
+  return Math.max(0, total);
 }
 
 function investmentCategoryCurrentValue(catKey){
-  if (catKey === 'prizeBonds') return computePrizeBondsTotals().totalCurrentValue;
-  if (catKey === 'nsc') return computeNscTotals().totalCurrentValue;
-  return computeMarketCategoryTotals(catKey).totalCurrentValue;
+  let v;
+  if (catKey === 'prizeBonds') v = computePrizeBondsTotals().totalCurrentValue;
+  else if (catKey === 'nsc') v = computeNscTotals().totalCurrentValue;
+  else v = computeMarketCategoryTotals(catKey).totalCurrentValue;
+  return v + planManualInvested(catKey);
 }
 function investmentCategoryInvested(catKey){
-  if (catKey === 'prizeBonds') return computePrizeBondsTotals().totalInvested;
-  if (catKey === 'nsc') return computeNscTotals().totalInvested;
-  return computeMarketCategoryTotals(catKey).totalInvested;
+  let v;
+  if (catKey === 'prizeBonds') v = computePrizeBondsTotals().totalInvested;
+  else if (catKey === 'nsc') v = computeNscTotals().totalInvested;
+  else v = computeMarketCategoryTotals(catKey).totalInvested;
+  return v + planManualInvested(catKey);
 }
 
 /** Amount actually bought/invested into a category in a given 'YYYY-MM' month — feeds the Monthly Plan tracker. */
 function monthlyActualForCategory(catKey, mKey){
   const manual = DATA.settings_monthlyPlan.actualOverrides && DATA.settings_monthlyPlan.actualOverrides[mKey];
   if (manual && Object.prototype.hasOwnProperty.call(manual, catKey)) return Number(manual[catKey]) || 0;
+  return autoMonthlyActualForCategory(catKey, mKey);
+}
+function autoMonthlyActualForCategory(catKey, mKey){
   if (catKey === 'prizeBonds'){
     return sumList(DATA.investments.prizeBonds.holdings.filter(h => monthKey(h.purchaseDate)===mKey).map(h => h.denomination*h.quantity));
   }
@@ -1257,7 +1274,7 @@ function renderDashboard(){
           <div class="card-label">Total Net Worth <button class="eye-toggle" id="eyeToggle" title="Hide/show all balances">👁</button></div>
           <div class="hero-value" id="netWorthValue">${formatCurrency(netWorth)}</div>
           <div class="card-change" style="margin-top:8px;">${changeHtml}</div>
-          <div style="color:var(--text-dim);font-size:11px;margin-top:8px;">Cash &amp; Bank + all 7 investment categories.</div>
+          <div style="color:var(--text-dim);font-size:11px;margin-top:8px;">Cash &amp; Bank + all investments (including amounts entered in Monthly Plan).</div>
         </div>
       </div>
 
@@ -2379,7 +2396,7 @@ function openPlanMonthEditor(mKey,onlyCat=null){
   document.getElementById('savePlanMonthEntries').onclick=()=>{const inputs=[...content.querySelectorAll('input')];const invalid=inputs.find(i=>i.value===''||!Number.isFinite(Number(i.value))||!i.checkValidity());if(invalid){invalid.reportValidity();invalid.focus();return;}
     const plan=DATA.settings_monthlyPlan;plan.actualOverrides ||= {};plan.overrides ||= {};plan.actualOverrides[mKey] ||= {};plan.overrides[mKey] ||= {};
     cats.forEach(cat=>{const target=Number(read(cat,'target').value),actual=Number(read(cat,'actual').value);if(target!==row.cats[cat].base)plan.overrides[mKey][cat]=target;if(actual!==row.cats[cat].actual||onlyCat)plan.actualOverrides[mKey][cat]=actual;});
-    saveData(DATA);closePlanMonthEditor();renderPage();showToast(`${row.label} investment changes saved.`);
+    saveData(DATA);maybeTakeDailySnapshot();closePlanMonthEditor();renderPage();showToast(`${row.label} investment changes saved.`);
   };
   document.getElementById('planMonthModalOverlay').classList.add('show');
 }
@@ -3407,6 +3424,7 @@ document.getElementById('menuToggleBtn').addEventListener('click',toggleNavigati
 syncNavButton();
 document.getElementById('drawerCloseBtn').addEventListener('click',closeSideDrawer);
 document.getElementById('drawerBackdrop').addEventListener('click',closeSideDrawer);
+try{ if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
 maybeTakeDailySnapshot();
 renderNav();
 renderPage();
