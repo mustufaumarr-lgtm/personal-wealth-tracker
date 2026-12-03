@@ -6,6 +6,7 @@
 <title>Rs. Tracker | Wealth & Cashflow</title>
 <meta name="theme-color" content="#0a1529">
 <meta name="color-scheme" content="dark">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" integrity="sha512-6HrPqAvK+lZElIZ4m5VdAauGrfD2EfRCJiYkAhDUIuyVNyyB9y1FFzj6IGU/3cUEx7EXl6RHbE2/VYSnr9+Zrg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
   :root{
@@ -704,7 +705,8 @@ function loadData(){
   }
 }
 
-function saveData(data){
+function saveData(data, skipStamp){
+  if (!skipStamp && !applyingRemote){ data.meta.updatedAt = new Date().toISOString(); scheduleCloudPush(); }
   try {
     if (usingMemoryFallback){
       memoryStore = data;
@@ -853,7 +855,7 @@ function computeNetWorth(){
 
 function maybeTakeDailySnapshot(){
   const today = todayISO();
-  if (DATA.meta.lastSnapshotDate === today){const snap=DATA.netWorthSnapshots.find(s=>s.date===today);if(snap){snap.cashBank=computeCashBankTotal();snap.investments=computeTotalInvestmentsValue();snap.netWorth=computeNetWorth();saveData(DATA);return;}}
+  if (DATA.meta.lastSnapshotDate === today){const snap=DATA.netWorthSnapshots.find(s=>s.date===today);if(snap){snap.cashBank=computeCashBankTotal();snap.investments=computeTotalInvestmentsValue();snap.netWorth=computeNetWorth();saveData(DATA,true);return;}}
   const netWorth = computeNetWorth();
   DATA.netWorthSnapshots.push({
     id: uid(),
@@ -864,7 +866,7 @@ function maybeTakeDailySnapshot(){
     createdAt: new Date().toISOString()
   });
   DATA.meta.lastSnapshotDate = today;
-  saveData(DATA);
+  saveData(DATA,true);
 }
 
 /* =========================================================
@@ -2757,6 +2759,9 @@ function renderSettings(){
       </div>
     </div>
 
+    <div class="section-title">Cloud Sync</div>
+    ${renderCloudCard()}
+
     <div class="section-title">Backup &amp; Data</div>
     <div class="card">
       <p style="font-size:13px;color:var(--text-dim);margin-bottom:14px;">Export a full JSON backup (for re-import here) or a CSV of your income/expenses (for Excel). A backup reminder appears automatically every 7 days.</p>
@@ -2799,6 +2804,7 @@ function attachSettingsEvents(){
     DATA.security.pinHash = null; saveData(DATA); renderPage(); showToast('PIN removed.');
   });
 
+  attachCloudEvents();
   document.getElementById('exportJsonBtn').addEventListener('click', () => exportJsonBackup(false));
   document.getElementById('exportCsvBtn').addEventListener('click', exportCsv);
   document.getElementById('importFileInput').addEventListener('change', handleImportFile);
@@ -3373,7 +3379,7 @@ function maybePromptBackup(){
   const daysSince = last ? (Date.now()-new Date(last).getTime())/86400000 : Infinity;
   if (daysSince < 7) return;
   DATA.backup.lastPromptAt = new Date().toISOString();
-  saveData(DATA);
+  saveData(DATA,true);
   if (!DATA.income.length && !DATA.expenses.length && !DATA.accounts.some(a=>a.balance!==0) && !Object.keys(DATA.settings_monthlyPlan.actualOverrides||{}).length) return; // nothing worth backing up yet
   setTimeout(async () => {
     if (await confirmDialog("It's been a week since your last backup — download a JSON backup of your data now?", {title:'Backup reminder', okLabel:'Download backup', danger:false})){
@@ -3398,6 +3404,137 @@ if(typeof Chart==='undefined'){
     }
   };
 }
+
+/* =========================================================
+   CLOUD SYNC (Supabase)
+   One row per signed-in user holds the whole app data as JSON.
+   Sign in by email link on each device; every save is pushed,
+   and the newer copy wins when a device opens the app.
+   ========================================================= */
+const SUPABASE_URL = 'https://tedhawgyyukwiwflctje.supabase.co';
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRlZGhhd2d5eXVrd2l3ZmxjdGplIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzMTM0NzMsImV4cCI6MjExMTg4OTQ3M30.AluYjB4Ljjo_fkwuN4FeHMjFOw703QX532XBK6JZ0w0';
+const SYNCED_USER_KEY = 'wealthTrackerSyncedUser';
+var sb = null, cloudUser = null, cloudStatus = 'Not signed in', cloudPushTimer = null, applyingRemote = false, cloudBusy = false;
+
+function hasMeaningfulData(d){
+  return d.income.length>0 || d.expenses.length>0 || d.accounts.some(a=>Number(a.balance)!==0) ||
+    Object.keys(d.settings_monthlyPlan.actualOverrides||{}).length>0 || d.savingsGoals.length>0 ||
+    Object.keys(MARKET_CATS).some(k=>d.investments[k].transactions.length>0) ||
+    d.investments.prizeBonds.holdings.length>0 || d.investments.nsc.certificates.length>0;
+}
+function setCloudStatus(t){ cloudStatus = t; const el = document.getElementById('cloudStatusText'); if (el) el.textContent = t; }
+function stampOf(d){ return Date.parse((d && d.meta && d.meta.updatedAt) || 0) || 0; }
+
+async function initCloud(){
+  if (!window.supabase || !window.supabase.createClient){ setCloudStatus('Cloud sync unavailable — check your internet connection.'); return; }
+  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth:{ persistSession:true, autoRefreshToken:true, detectSessionInUrl:true, flowType:'implicit' } });
+  sb.auth.onAuthStateChange((evt, session) => {
+    const prev = cloudUser && cloudUser.id;
+    cloudUser = session ? session.user : null;
+    if (cloudUser && cloudUser.id !== prev) setTimeout(() => pullFromCloud(), 0);
+    if (!cloudUser) setCloudStatus('Not signed in');
+    if (currentPage === 'settings') renderPage();
+  });
+  const { data:{ session } } = await sb.auth.getSession();
+  if (session && !cloudUser){ cloudUser = session.user; await pullFromCloud(); }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && cloudUser) pullFromCloud(); });
+}
+
+function applyRemoteData(remote){
+  applyingRemote = true;
+  DATA = migrateData(remote);
+  saveData(DATA, true);
+  applyingRemote = false;
+  renderNav(); renderPage();
+}
+
+async function pullFromCloud(){
+  if (!sb || !cloudUser || cloudBusy) return;
+  cloudBusy = true; setCloudStatus('Syncing…');
+  try {
+    const { data, error } = await sb.from('wealth_data').select('data').eq('user_id', cloudUser.id).maybeSingle();
+    if (error) throw error;
+    const firstTimeHere = localStorage.getItem(SYNCED_USER_KEY) !== cloudUser.id;
+    const remote = data && data.data;
+    if (!remote){
+      await pushToCloud(true);
+    } else if (firstTimeHere){
+      // First sign-in on this device: never overwrite cloud data by accident.
+      let useCloud = true;
+      if (hasMeaningfulData(DATA)){
+        cloudBusy = false;
+        useCloud = await confirmDialog('This device already has data, and your cloud account has data too. Which copy do you want to keep? The other one will be replaced.', { title:'Choose data to keep', okLabel:'Use cloud data', cancelLabel:'Use this device', danger:false });
+        cloudBusy = true;
+      }
+      if (useCloud) applyRemoteData(remote); else await pushToCloud(true);
+    } else if (stampOf(remote) > stampOf(DATA)){
+      applyRemoteData(remote);
+    } else if (stampOf(DATA) > stampOf(remote)){
+      await pushToCloud(true);
+    }
+    localStorage.setItem(SYNCED_USER_KEY, cloudUser.id);
+    setCloudStatus('Synced · ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}));
+  } catch(e){
+    setCloudStatus('Sync error: ' + (e.message || e));
+  } finally { cloudBusy = false; }
+}
+
+function scheduleCloudPush(){
+  if (!sb || !cloudUser) return;
+  clearTimeout(cloudPushTimer);
+  setCloudStatus('Saving to cloud…');
+  cloudPushTimer = setTimeout(() => pushToCloud(), 1200);
+}
+async function pushToCloud(inPull){
+  if (!sb || !cloudUser) return;
+  try {
+    const { error } = await sb.from('wealth_data').upsert({ user_id: cloudUser.id, data: DATA, updated_at: new Date().toISOString() });
+    if (error) throw error;
+    localStorage.setItem(SYNCED_USER_KEY, cloudUser.id);
+    if (!inPull) setCloudStatus('Saved to cloud · ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}));
+  } catch(e){
+    setCloudStatus('Not saved to cloud: ' + (e.message || e) + ' — will retry on next change.');
+  }
+}
+window.addEventListener('online', () => { if (cloudUser) pullFromCloud(); });
+
+function renderCloudCard(){
+  if (!sb) return `<div class="card"><p style="font-size:13px;color:var(--text-dim);">${escapeHtml(cloudStatus)}</p></div>`;
+  if (cloudUser) return `<div class="card">
+      <p style="font-size:13px;margin-bottom:6px;">Signed in as <strong>${escapeHtml(cloudUser.email||'')}</strong></p>
+      <p id="cloudStatusText" style="font-size:12px;color:var(--text-dim);margin-bottom:12px;">${escapeHtml(cloudStatus)}</p>
+      <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px;">Sign in with the same email on any phone or laptop to see the same data.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-sm" id="cloudSyncNowBtn">Sync now</button><button class="btn btn-sm btn-ghost" id="cloudSignOutBtn">Sign out</button></div>
+    </div>`;
+  return `<div class="card">
+      <p style="font-size:13px;color:var(--text-dim);margin-bottom:12px;">Sign in to save your data online and open it on any phone or laptop. We'll email you a sign-in link — no password needed.</p>
+      <div class="field"><label for="cloudEmailInput">Email</label><input type="email" id="cloudEmailInput" autocomplete="email" placeholder="you@example.com"></div>
+      <button class="btn btn-primary btn-sm" id="cloudSendLinkBtn">Email me a sign-in link</button>
+      <p id="cloudStatusText" style="font-size:12px;color:var(--text-dim);margin-top:10px;">${escapeHtml(cloudStatus)}</p>
+    </div>`;
+}
+function attachCloudEvents(){
+  const send = document.getElementById('cloudSendLinkBtn');
+  if (send) send.addEventListener('click', async () => {
+    const email = document.getElementById('cloudEmailInput').value.trim();
+    if (!/^\S+@\S+\.\S+$/.test(email)){ showToast('Enter a valid email.'); return; }
+    send.disabled = true;
+    const { error } = await sb.auth.signInWithOtp({ email, options:{ emailRedirectTo: location.origin + location.pathname } });
+    send.disabled = false;
+    if (error) setCloudStatus('Could not send link: ' + error.message);
+    else setCloudStatus('Check ' + email + ' and tap the sign-in link. Open it on this same device and browser.');
+  });
+  const now = document.getElementById('cloudSyncNowBtn');
+  if (now) now.addEventListener('click', () => pullFromCloud());
+  const out = document.getElementById('cloudSignOutBtn');
+  if (out) out.addEventListener('click', async () => {
+    if (!await confirmDialog('Sign out of cloud sync on this device? Your data stays saved in the cloud and on this device.', {okLabel:'Sign out', danger:false})) return;
+    await sb.auth.signOut();
+    localStorage.removeItem(SYNCED_USER_KEY);
+    showToast('Signed out.');
+  });
+}
+
 /* ---------- INIT ---------- */
 function openSideDrawer(){
   document.getElementById('sideDrawer').classList.add('open');
@@ -3430,6 +3567,7 @@ renderNav();
 renderPage();
 if (DATA.security.pinHash) lockApp();
 maybePromptBackup();
+initCloud();
 </script>
 </body>
 </html>
