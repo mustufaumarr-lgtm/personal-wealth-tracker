@@ -3448,32 +3448,45 @@ function applyRemoteData(remote){
   renderNav(); renderPage();
 }
 
+function summarizeData(d){
+  const cash = d.accounts.reduce((t,x)=>t+(Number(x.balance)||0),0);
+  return `${d.income.length} income, ${d.expenses.length} expenses, cash & bank ${formatCurrency(cash)}`;
+}
+function remoteLooksFull(remote){
+  try { return hasMeaningfulData(migrateData(JSON.parse(JSON.stringify(remote)))); } catch(e){ return false; }
+}
+
 async function pullFromCloud(){
   if (!sb || !cloudUser || cloudBusy) return;
   cloudBusy = true; setCloudStatus('Syncing…');
   try {
     const { data, error } = await sb.from('wealth_data').select('data').eq('user_id', cloudUser.id).maybeSingle();
     if (error) throw error;
-    const firstTimeHere = localStorage.getItem(SYNCED_USER_KEY) !== cloudUser.id;
     const remote = data && data.data;
-    if (!remote){
-      await pushToCloud(true);
-    } else if (firstTimeHere){
-      // First sign-in on this device: never overwrite cloud data by accident.
-      let useCloud = true;
-      if (hasMeaningfulData(DATA)){
+    const remoteHas = !!remote && remoteLooksFull(remote);
+    const localHas = hasMeaningfulData(DATA);
+    const firstTimeHere = localStorage.getItem(SYNCED_USER_KEY) !== cloudUser.id;
+    if (!remoteHas && localHas){
+      await pushToCloud(true, true);            // cloud empty: upload what this device has
+    } else if (remoteHas && !localHas){
+      applyRemoteData(remote);                  // this device empty: load from cloud
+    } else if (remoteHas && localHas){
+      if (firstTimeHere){
+        const cloudCopy = migrateData(JSON.parse(JSON.stringify(remote)));
         cloudBusy = false;
-        useCloud = await confirmDialog('This device already has data, and your cloud account has data too. Which copy do you want to keep? The other one will be replaced.', { title:'Choose data to keep', okLabel:'Use cloud data', cancelLabel:'Use this device', danger:false });
+        const useCloud = await confirmDialog(`This device has data (${summarizeData(DATA)}) and your cloud account also has data (${summarizeData(cloudCopy)}). Which one do you want to keep? The other will be replaced.`, { title:'Choose data to keep', okLabel:'Use cloud data', cancelLabel:'Use this device', danger:false });
         cloudBusy = true;
+        if (useCloud) applyRemoteData(remote); else await pushToCloud(true, true);
+      } else if (stampOf(remote) > stampOf(DATA)){
+        applyRemoteData(remote);
+      } else if (stampOf(DATA) > stampOf(remote)){
+        await pushToCloud(true, true);
       }
-      if (useCloud) applyRemoteData(remote); else await pushToCloud(true);
-    } else if (stampOf(remote) > stampOf(DATA)){
-      applyRemoteData(remote);
-    } else if (stampOf(DATA) > stampOf(remote)){
-      await pushToCloud(true);
+    } else if (!remote){
+      await pushToCloud(true, true);            // both empty: just create the cloud row
     }
     localStorage.setItem(SYNCED_USER_KEY, cloudUser.id);
-    setCloudStatus('Synced · ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}));
+    setCloudStatus('Synced · ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) + ' · ' + summarizeData(DATA));
   } catch(e){
     setCloudStatus('Sync error: ' + (e.message || e));
   } finally { cloudBusy = false; }
@@ -3485,15 +3498,20 @@ function scheduleCloudPush(){
   setCloudStatus('Saving to cloud…');
   cloudPushTimer = setTimeout(() => pushToCloud(), 1200);
 }
-async function pushToCloud(inPull){
+async function pushToCloud(inPull, force){
   if (!sb || !cloudUser) return;
   try {
+    // Safety: an empty device must never overwrite real data that is already in the cloud.
+    if (!force && !hasMeaningfulData(DATA)){
+      const { data } = await sb.from('wealth_data').select('data').eq('user_id', cloudUser.id).maybeSingle();
+      if (data && data.data && remoteLooksFull(data.data)){ setCloudStatus('Not saved: this device is empty but the cloud has data. Tap "Load cloud data into this device".'); return; }
+    }
     const { error } = await sb.from('wealth_data').upsert({ user_id: cloudUser.id, data: DATA, updated_at: new Date().toISOString() });
     if (error) throw error;
     localStorage.setItem(SYNCED_USER_KEY, cloudUser.id);
-    if (!inPull) setCloudStatus('Saved to cloud · ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}));
+    if (!inPull) setCloudStatus('Saved to cloud · ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) + ' · ' + summarizeData(DATA));
   } catch(e){
-    setCloudStatus('Not saved to cloud: ' + (e.message || e) + ' — will retry on next change.');
+    setCloudStatus('NOT saved to cloud: ' + (e.message || e) + ' — will retry on next change.');
   }
 }
 window.addEventListener('online', () => { if (cloudUser) pullFromCloud(); });
@@ -3504,7 +3522,7 @@ function renderCloudCard(){
       <p style="font-size:13px;margin-bottom:6px;">Signed in as <strong>${escapeHtml(cloudUser.email||'')}</strong></p>
       <p id="cloudStatusText" style="font-size:12px;color:var(--text-dim);margin-bottom:12px;">${escapeHtml(cloudStatus)}</p>
       <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px;">Sign in with the same email on any phone or laptop to see the same data.</p>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-sm" id="cloudSyncNowBtn">Sync now</button><button class="btn btn-sm btn-ghost" id="cloudSignOutBtn">Sign out</button></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-sm" id="cloudSyncNowBtn">Sync now</button><button class="btn btn-sm" id="cloudUploadBtn">Upload this device to cloud</button><button class="btn btn-sm" id="cloudDownloadBtn">Load cloud data into this device</button><button class="btn btn-sm btn-ghost" id="cloudSignOutBtn">Sign out</button></div>
     </div>`;
   return `<div class="card">
       <p style="font-size:13px;color:var(--text-dim);margin-bottom:12px;">Sign in to save your data online and open it on any phone or laptop. We'll email you a sign-in link — no password needed.</p>
@@ -3526,6 +3544,20 @@ function attachCloudEvents(){
   });
   const now = document.getElementById('cloudSyncNowBtn');
   if (now) now.addEventListener('click', () => pullFromCloud());
+  const up = document.getElementById('cloudUploadBtn');
+  if (up) up.addEventListener('click', async () => {
+    if (!await confirmDialog('Replace the cloud copy with the data on THIS device (' + summarizeData(DATA) + ')?', {okLabel:'Upload & replace cloud', danger:false})) return;
+    DATA.meta.updatedAt = new Date().toISOString(); saveData(DATA, true);
+    await pushToCloud(false, true);
+  });
+  const down = document.getElementById('cloudDownloadBtn');
+  if (down) down.addEventListener('click', async () => {
+    const { data, error } = await sb.from('wealth_data').select('data').eq('user_id', cloudUser.id).maybeSingle();
+    if (error || !data || !data.data){ setCloudStatus('Nothing in the cloud yet.'); return; }
+    const copy = migrateData(JSON.parse(JSON.stringify(data.data)));
+    if (!await confirmDialog('Replace the data on THIS device with the cloud copy (' + summarizeData(copy) + ')?', {okLabel:'Load cloud data', danger:false})) return;
+    applyRemoteData(data.data); setCloudStatus('Loaded from cloud · ' + summarizeData(DATA));
+  });
   const out = document.getElementById('cloudSignOutBtn');
   if (out) out.addEventListener('click', async () => {
     if (!await confirmDialog('Sign out of cloud sync on this device? Your data stays saved in the cloud and on this device.', {okLabel:'Sign out', danger:false})) return;
